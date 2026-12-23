@@ -21,6 +21,9 @@ affiliated with Anthropic.
 
 ## Set up (about 5 minutes)
 
+For every step with what you should see, and fixes for common problems, see the
+[setup and troubleshooting guide](SETUP.md).
+
 1. **Install CodeNod on your watch** from the Connect IQ Store.
 2. **Install [Tailscale](https://tailscale.com/download)** on your computer and your phone, and
    sign in to the same account on both. It is free, and it lets your phone reach your computer
