@@ -1,0 +1,16 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "codenod",
+  "description": "CodeNod: answer Claude Code from your Garmin watch.",
+  "owner": {
+    "name": "CodeNod"
+  },
+  "plugins": [
+    {
+      "name": "codenod",
+      "source": "./plugin",
+      "description": "Answer Claude Code's permission requests from your Garmin watch.",
+      "version": "1.0.0"
+    }
+  ]
+}

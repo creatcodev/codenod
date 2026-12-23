@@ -1,0 +1,11 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "codenod",
+  "version": "1.0.0",
+  "description": "Answer Claude Code's permission requests from your Garmin watch: see exactly what it wants to run or change, then allow or deny it. Needs the CodeNod watch app and Tailscale.",
+  "author": { "name": "creatcodev", "email": "creatcodev@gmail.com" },
+  "homepage": "https://github.com/creatcodev/codenod",
+  "repository": "https://github.com/creatcodev/codenod",
+  "license": "SEE LICENSE IN LICENSE",
+  "keywords": ["garmin", "watch", "permissions", "approvals", "wearable"]
+}

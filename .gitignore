@@ -1,0 +1,8 @@
+/bin/
+dist/
+__pycache__/
+*.pyc
+.claude/*.vanta-backup
+.claude/*.codenod-backup
+.claude/
+.DS_Store

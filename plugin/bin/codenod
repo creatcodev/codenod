@@ -1,0 +1,30 @@
+#!/bin/sh
+# Runs the CodeNod bridge script with Python 3, or does nothing if there is none,
+# so Claude Code just keeps its normal prompts.
+# On a Mac without the developer tools, /usr/bin/python3 would ask to install them
+# every time, so it is skipped there.
+DIR=$(cd "$(dirname "$0")/.." && pwd)
+
+# Windows (Git Bash and the like) isn't supported yet. Its "python3" is often a
+# Microsoft Store placeholder that prints an error, so the hooks stop here, quietly,
+# and Claude Code asks on the computer as usual.
+case "$(uname -s 2>/dev/null)" in
+  MINGW*|MSYS*|CYGWIN*|Windows_NT)
+    if [ "$1" != hook ]; then
+      echo "CodeNod works with Claude Code on macOS and Linux. Windows isn't supported yet, so"
+      echo "CodeNod does nothing here and Claude Code asks you on this computer as usual."
+    fi
+    exit 0 ;;
+esac
+
+for PY in python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+  P=$(command -v "$PY" 2>/dev/null) || continue
+  if [ "$P" = /usr/bin/python3 ] && [ "$(uname)" = Darwin ] && ! xcode-select -p >/dev/null 2>&1; then
+    continue
+  fi
+  exec "$P" "$DIR/bridge/codenod.py" "$@"
+done
+if [ "$1" != hook ]; then
+  echo "CodeNod needs Python 3. On a Mac, run: xcode-select --install"
+fi
+exit 0
