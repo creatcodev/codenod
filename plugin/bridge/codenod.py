@@ -58,6 +58,11 @@ STATE_MAX = 8 * 1024         # bytes of state sent to the watch; small watches r
 BAD_TOKEN_DELAY = 1.0        # wrong tokens are answered one at a time, this slowly
 TOKEN_WORDS = 5              # 5 words from 1024 = 50 bits; at 1 guess a second,
                              # guessing takes millions of years
+SERVE_WAIT = 20              # seconds setup waits for "tailscale serve"
+HTTPS_WAIT = 15              # seconds status waits for the https address to answer
+HTTPS_WAIT_SETUP = 60        # setup waits longer: the first visit gets the certificate
+AWAKE_FOR = 30 * 60          # a busy session keeps the computer awake this long after its
+                             # last event (a long command sends none while it runs)
 
 # These need a real answer, not a yes or no, so they are left to the computer.
 MAC_ONLY_TOOLS = ("AskUserQuestion", "ExitPlanMode")
@@ -441,6 +446,15 @@ class Store:
     def _waiting(self):
         return [(r, q) for r, q in self.pending.items() if not q["decision"]]
 
+    def busy(self):
+        """Is Claude working, or waiting for an answer? Then the computer should stay awake."""
+        now = time.time()
+        with self.cond:
+            if self._waiting():
+                return True
+            return any(s["state"] in ("working", "needs_mac") and now - s["seen"] < AWAKE_FOR
+                       for s in self.sessions.values())
+
     def status(self):
         with self.cond:
             seen = self.watch_seen
@@ -760,13 +774,66 @@ def make_server(watch_token, hook_token, port=PORT, store=None, log=True):
     return Server(("127.0.0.1", port), Handler)
 
 
+def keep_awake_command():
+    """A command that keeps this computer from going to sleep by itself until it is
+    stopped or the bridge exits, or None if there is none. The screen can still turn
+    off, and closing a laptop's lid still puts it to sleep."""
+    import shutil
+    if sys.platform == "darwin" and shutil.which("caffeinate"):
+        return ["caffeinate", "-i", "-w", str(os.getpid())]
+    if sys.platform.startswith("linux") and shutil.which("systemd-inhibit"):
+        # "read" ends when the bridge exits and its end of the pipe closes.
+        return ["systemd-inhibit", "--what=idle", "--who=" + APP,
+                "--why=Claude Code is working", "--mode=block", "sh", "-c", "read _"]
+    return None
+
+
+class KeepAwake:
+    """Runs keep_awake_command() while Claude Code is busy, so the watch can still
+    reach the computer when the user has walked away."""
+
+    def __init__(self, command):
+        self.command, self.proc = command, None
+
+    def update(self, busy):
+        import subprocess
+        running = self.proc is not None and self.proc.poll() is None
+        if busy and not running and self.command:
+            try:
+                self.proc = subprocess.Popen(self.command, stdin=subprocess.PIPE,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                self.command, self.proc = None, None   # can't on this computer: stop trying
+        elif not busy and self.proc is not None:
+            if running:
+                self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except Exception:
+                self.proc.kill()
+                self.proc.wait()
+            self.proc.stdin.close()
+            self.proc = None
+
+
+def keep_awake_loop(store, awake, every=15):
+    while True:
+        awake.update(store.busy())
+        time.sleep(every)
+
+
 def serve():
+    import threading
     watch, hook_tok = TokenFile(WATCH_TOKEN_FILE), TokenFile(HOOK_TOKEN_FILE)
+    store = Store()
     try:
-        server = make_server(watch.get, hook_tok.get)
+        server = make_server(watch.get, hook_tok.get, store=store)
     except OSError as e:
         sys.exit("Can't listen on 127.0.0.1:%d (%s). Is the bridge already running?" % (PORT, e))
     print("%s bridge %s on http://127.0.0.1:%d (Ctrl+C to stop)" % (APP, VERSION, PORT), flush=True)
+    if os.environ.get("CODENOD_KEEP_AWAKE") != "0":
+        threading.Thread(target=keep_awake_loop, args=(store, KeepAwake(keep_awake_command())),
+                         daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -1019,8 +1086,19 @@ def tailscale(*args, timeout=10):
     try:
         out = subprocess.run([exe] + list(args), capture_output=True, timeout=timeout, text=True)
         return out.returncode, (out.stdout or "") + (out.stderr or "")
+    except subprocess.TimeoutExpired as e:
+        # It may be waiting for the user, such as an OK in the browser: keep what it said.
+        said = "".join(x.decode("utf-8", "replace") if isinstance(x, bytes) else (x or "")
+                       for x in (e.stdout, e.stderr))
+        return 1, said or "it didn't finish in %d seconds" % timeout
     except Exception as e:
         return 1, str(e)
+
+
+def approval_link(text):
+    """The link Tailscale prints when something needs the user's OK in the browser."""
+    m = re.search(r"https://login\.tailscale\.com/\S+", text or "")
+    return m.group(0).rstrip(".,)") if m else None
 
 
 def tailscale_json(*args):
@@ -1068,6 +1146,48 @@ def phone_on_tailscale(st):
     peers = (st or {}).get("Peer") or {}
     return any(str(p.get("OS", "")).lower() in ("ios", "android") for p in peers.values()
                if isinstance(p, dict))
+
+
+def is_bridge_reply(reply):
+    """Is this raw HTTP reply the bridge turning away a request without pairing words?"""
+    head, _, rest = bytes(reply).partition(b"\r\n")
+    return head.split()[1:2] == [b"401"] and b"\r\nserver: " + APP.lower().encode() in \
+        b"\r\n" + rest.lower()
+
+
+def address_answers(st, timeout):
+    """(True, "") if the bridge answers at this computer's Tailscale https address,
+    else (False, why). The first visit also makes Tailscale get the HTTPS certificate,
+    which can take a while, so the watch's first try doesn't time out waiting for it.
+
+    It connects to this computer's own Tailscale IP, so it works whatever DNS this
+    computer uses. It doesn't check the certificate: the phone does that."""
+    import socket
+    import ssl
+    try:
+        name = st["Self"]["DNSName"].rstrip(".")
+        ip = next(a for a in st["Self"]["TailscaleIPs"] if "." in a)
+    except (TypeError, KeyError, AttributeError, StopIteration):
+        return False, "this computer's Tailscale address is unknown"
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    reply = b""
+    try:
+        with socket.create_connection((ip, 443), timeout=timeout) as raw:
+            with ctx.wrap_socket(raw, server_hostname=name) as tls:
+                tls.sendall(("GET /w/peek HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n"
+                             % name).encode())
+                while len(reply) < 4096:
+                    chunk = tls.recv(4096)
+                    if not chunk:
+                        break
+                    reply += chunk
+    except (OSError, ssl.SSLError) as e:
+        return False, one_line(str(e) or type(e).__name__, 80)
+    if is_bridge_reply(reply):
+        return True, ""
+    return False, one_line(reply.split(b"\r\n", 1)[0].decode("latin-1"), 80) or "no answer"
 
 
 def grouped(token):
@@ -1253,6 +1373,8 @@ def check(fix, plugin):
         else:
             c.todo("Bridge not running", "Run %s, or start a Claude Code session." % again)
 
+    seen = info.get("watch_seen") if info else None
+    served = False
     st = tailscale_json("status")
     if st is None:
         c.todo("Tailscale isn't installed",
@@ -1276,18 +1398,38 @@ def check(fix, plugin):
                    "don't need it any more, run: tailscale serve reset   then run %s again." % again, "!!")
         elif not serves_bridge(serve) and fix and info:
             # Only once the bridge answers: never share another program on this port.
-            got = tailscale("serve", "--bg", str(PORT), timeout=60)
+            # On a new Tailscale account this waits for an OK in the browser, so don't wait long.
+            got = tailscale("serve", "--bg", str(PORT), timeout=SERVE_WAIT)
             serve = tailscale_json("serve", "status")
             if not serves_bridge(serve):
-                c.todo("Couldn't run \"tailscale serve\": %s" % one_line(got[1] if got else "", 160),
-                       "Run: tailscale serve --bg %d   then run %s again." % (PORT, again))
+                said = got[1] if got else ""
+                link = approval_link(said)
+                if link:
+                    c.todo("Tailscale needs your OK to share this computer's address with your devices",
+                           "Open %s in your browser, click Enable (or Approve), then run %s again."
+                           % (link, again))
+                else:
+                    c.todo("Couldn't run \"tailscale serve\": %s" % one_line(said, 160),
+                           "Run: tailscale serve --bg %d   then run %s again." % (PORT, again))
         if serves_bridge(serve) and not info and port_open():
             c.todo("Tailscale shares port %d, but CodeNod isn't what is running there" % PORT,
                    "Stop sharing it now: tailscale serve reset   then free port %d and run %s again."
                    % (PORT, again), "!!")
         elif serves_bridge(serve):
+            served = True
             c.ok("Tailscale serves %s to the bridge (only devices on your Tailscale network "
                  "can reach it, and only with the pairing words)" % tailscale_address(st))
+            # A watch that checked in lately already proves the address works.
+            if info and (seen is None or seen >= 120):
+                answers, why = address_answers(st, HTTPS_WAIT_SETUP if fix else HTTPS_WAIT)
+                if answers:
+                    c.ok("%s answers over HTTPS" % tailscale_address(st))
+                else:
+                    c.todo("%s doesn't answer over HTTPS from this computer (%s)"
+                           % (tailscale_address(st), why),
+                           "Wait a minute (Tailscale may still be getting the HTTPS certificate), then "
+                           "run %s again. If it keeps failing, quit Tailscale on this computer, open "
+                           "it again and run %s." % (again, again))
         elif not fix and not other:
             c.todo("Tailscale doesn't serve the bridge yet", "Run %s." % again)
         if funnel_on(serve):
@@ -1300,7 +1442,6 @@ def check(fix, plugin):
                    "Install Tailscale on your phone, sign in with the same account and "
                    "connect it, then run %s again." % again)
 
-    seen = info.get("watch_seen") if info else None
     if seen is not None and seen < 120:
         c.ok("Watch connected (checked in %d seconds ago)" % seen)
     elif seen is not None:
@@ -1312,7 +1453,7 @@ def check(fix, plugin):
                "Settings, enter the bridge address and pairing words from %s, then open CodeNod on "
                "the watch and run %s." % (where, "/codenod:status" if plugin else "status"))
     c.show()
-    if fix and seen is None and st and st.get("CertDomains"):
+    if fix and seen is None and served:    # only once Tailscale shares the address
         print()
         pair(page=plugin, st=st)
 

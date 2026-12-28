@@ -76,6 +76,10 @@ The step most people need is turning on **HTTPS in Tailscale**: open
 [login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns), turn on **MagicDNS**
 and **HTTPS Certificates**, then run `/codenod:setup` again.
 
+On a new Tailscale account, setup may also say **Tailscale needs your OK** and show a link.
+Open the link, click **Enable**, then run `/codenod:setup` again. The first time can take up to
+a minute while Tailscale gets the HTTPS certificate for your address.
+
 **You should see:** a page opens in your computer's browser with your **bridge address**
 (it starts with `https://` and ends with `.ts.net`) and five **pairing words**. They are shown
 only in that page, never in the chat, so Claude never sees them. If you close the page, type
@@ -120,6 +124,11 @@ so there is nothing to keep running.
 
 ## Using it day to day
 
+- **Keep CodeNod open on your watch while you're away.** Then it buzzes the moment Claude needs
+  you. When it's closed, an alert can take up to 5 minutes (see the last point).
+- **Leave your computer on, with the lid open.** While Claude works or waits for you, CodeNod
+  keeps the computer from going to sleep by itself (the screen can still turn off). Closing a
+  laptop's lid still puts it to sleep. Once Claude is done, the computer sleeps as usual.
 - **Allow once** lets Claude do that one thing. **Deny** asks Claude to try something else.
   **Deny and stop** stops Claude.
 - **UP / DOWN** or a swipe scrolls a long request, and switches between sessions when nothing is
@@ -166,6 +175,8 @@ Each line marked `--` or `!!` comes with a **Next:** step. The most common ones:
 | Bridge not running | Run `/codenod:setup` again, or start a new Claude Code session. |
 | Watch hasn't connected yet | Do steps 5 and 6. |
 | Tailscale already shares ... at ... | Another program uses your Tailscale address. Run `tailscale serve status` in a terminal to see what. If you don't need it, run `tailscale serve reset`, then `/codenod:setup`. |
+| Tailscale needs your OK to share this computer's address | Open the link it shows, click **Enable**, then run `/codenod:setup` again. |
+| ... doesn't answer over HTTPS from this computer | Wait a minute and run `/codenod:setup` again: the first time, Tailscale needs a moment to get the HTTPS certificate. If it keeps happening, quit Tailscale on the computer, open it again and run `/codenod:setup`. |
 | Couldn't run "tailscale serve" | Run the command it shows in a terminal. On **Linux**, if it says access denied, first run `sudo tailscale set --operator=$USER` once, then run `/codenod:setup` again. |
 | Something else is using port 8787 | Another program uses CodeNod's port. Close it, or ask support how to use another port. |
 | Old CodeNod hooks in ... would answer twice | You once set CodeNod up without the plugin. Run `/codenod:setup` again: it removes the old hooks. |
@@ -186,7 +197,7 @@ That alert comes at most every 5 minutes (Garmin's limit), so it can take a whil
 also hold alerts back during sleep mode or Do Not Disturb.
 
 **It worked yesterday, today it doesn't.**
-Usually one of these: the computer went to sleep, Tailscale got switched off on the phone, the
+Usually one of these: the computer went to sleep (or its lid was closed), Tailscale got switched off on the phone, the
 phone's battery saver closed the Garmin Connect app, or the phone is too far away. Check them,
 then open CodeNod again.
 

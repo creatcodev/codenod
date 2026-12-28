@@ -472,7 +472,7 @@ class Setup(unittest.TestCase):
     def setUp(self):
         self.saved = {k: getattr(codenod, k) for k in
                       ("tailscale_json", "tailscale", "open_pair_page", "bridge_info", "start_bridge",
-                       "port_open")}
+                       "port_open", "address_answers")}
         self.settings = os.path.join(tempfile.mkdtemp(dir=TMP), "settings.json")
         os.environ["CODENOD_CLAUDE_SETTINGS"] = self.settings
         # Never see the plugins installed in the real ~/.claude.
@@ -483,7 +483,15 @@ class Setup(unittest.TestCase):
         codenod.open_pair_page = lambda a, t: self.opened.append((a, t)) or True
         codenod.bridge_info = lambda: {"version": codenod.VERSION, "watch_seen": None}
         codenod.start_bridge = lambda: False
+        self.answers = (True, "")
+        self.https_checks = 0
+
+        def answers(st, timeout):
+            self.https_checks += 1
+            return self.answers
+        codenod.address_answers = answers
         self.serving = False
+        self.serve_says = None   # what "tailscale serve" prints when it doesn't start sharing
         self.funnel = False
         self.other = None     # what Tailscale already shares, if not the bridge
 
@@ -521,6 +529,8 @@ class Setup(unittest.TestCase):
 
         def ts(*args, timeout=10):
             if args[:2] == ("serve", "--bg"):
+                if self.serve_says is not None:
+                    return 1, self.serve_says
                 self.serving = True
             return 0, ""
         codenod.tailscale_json, codenod.tailscale = ts_json, ts
@@ -561,6 +571,40 @@ class Setup(unittest.TestCase):
         self.assertIn("Next: On your phone, open Garmin Connect", text)
         self.assertEqual(self.opened[0][0], "https://me.tail1.ts.net")
         self.assertIn("not shown here", text)
+
+    def test_serve_needs_an_ok_in_the_browser(self):
+        self.fake_tailscale(self.READY)
+        self.serve_says = ("Serve is not enabled on your tailnet.\nTo enable, visit:\n\n"
+                           "         https://login.tailscale.com/f/serve?node=abc123\n")
+        text = self.run_check(True)
+        self.assertIn("Tailscale needs your OK", text)
+        self.assertIn("Next: Open https://login.tailscale.com/f/serve?node=abc123 in your browser",
+                      text)
+        self.assertEqual(self.opened, [])     # no pairing page while the address doesn't work
+
+    def test_serve_fails_another_way(self):
+        self.fake_tailscale(self.READY)
+        self.serve_says = "some error"
+        text = self.run_check(True)
+        self.assertIn('Couldn\'t run "tailscale serve": some error', text)
+        self.assertEqual(self.opened, [])
+
+    def test_https_address_checked(self):
+        self.serving = True
+        self.fake_tailscale(self.READY)
+        self.assertIn("ok  https://me.tail1.ts.net answers over HTTPS", self.run_check(False))
+        self.answers = (False, "timed out")
+        text = self.run_check(False)
+        self.assertIn("doesn't answer over HTTPS from this computer (timed out)", text)
+        self.assertIn("Next: Wait a minute", text)
+
+    def test_https_check_skipped_when_watch_is_connected(self):
+        self.serving = True
+        self.fake_tailscale(self.READY)
+        self.answers = (False, "timed out")
+        codenod.bridge_info = lambda: {"version": codenod.VERSION, "watch_seen": 4}
+        self.assertIn("Next: Nothing", self.run_check(False))
+        self.assertEqual(self.https_checks, 0)
 
     def test_status_changes_nothing(self):
         self.fake_tailscale(self.READY)
@@ -700,3 +744,102 @@ class Windows(unittest.TestCase):
     def test_launcher_runs_python_elsewhere(self):
         res, ran = self.run_launcher("Linux", "hook")
         self.assertTrue(ran)
+
+
+class Reachable(unittest.TestCase):
+    """The pieces of the https check and of "tailscale serve" that don't need Tailscale."""
+
+    def test_bridge_reply(self):
+        self.assertTrue(codenod.is_bridge_reply(
+            b"HTTP/1.1 401 Unauthorized\r\nServer: CodeNod \r\nContent-Length: 2\r\n\r\n{}"))
+        self.assertFalse(codenod.is_bridge_reply(b"HTTP/1.1 401 Unauthorized\r\nServer: nginx\r\n\r\n"))
+        self.assertFalse(codenod.is_bridge_reply(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"))
+        self.assertFalse(codenod.is_bridge_reply(b""))
+
+    def test_real_bridge_reply_is_recognised(self):
+        server = codenod.make_server(lambda: "w", lambda: "h", port=8796, log=False)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            import socket
+            with socket.create_connection(("127.0.0.1", 8796), timeout=5) as s:
+                s.sendall(b"GET /w/peek HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                reply = b""
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    reply += chunk
+            self.assertTrue(codenod.is_bridge_reply(reply))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_unknown_address(self):
+        self.assertEqual(codenod.address_answers({}, 1)[0], False)
+        self.assertEqual(codenod.address_answers({"Self": {"DNSName": "a.", "TailscaleIPs": []}}, 1)[0],
+                         False)
+
+    def test_approval_link(self):
+        self.assertEqual(codenod.approval_link(
+            "To enable, visit:\n\n   https://login.tailscale.com/f/serve?node=n1.\n"),
+            "https://login.tailscale.com/f/serve?node=n1")
+        self.assertIsNone(codenod.approval_link("error: something else"))
+
+    def test_waiting_command_keeps_what_it_said(self):
+        fake = os.path.join(TMP, "fake-tailscale")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\necho 'To enable, visit:'\necho ' https://login.tailscale.com/f/serve?node=x'\n"
+                    "exec sleep 30\n")
+        os.chmod(fake, 0o755)
+        saved = codenod.tailscale_exe
+        codenod.tailscale_exe = lambda: fake
+        try:
+            start = time.time()
+            code, said = codenod.tailscale("serve", "--bg", "1", timeout=1)
+        finally:
+            codenod.tailscale_exe = saved
+        self.assertLess(time.time() - start, 10)
+        self.assertEqual(codenod.approval_link(said), "https://login.tailscale.com/f/serve?node=x")
+
+
+class Awake(unittest.TestCase):
+    def ev(self, name, sid="s1"):
+        return {"hook_event_name": name, "session_id": sid, "cwd": "/x/p"}
+
+    def test_busy_while_working_or_asked(self):
+        st = codenod.Store()
+        self.assertFalse(st.busy())
+        st.event(self.ev("UserPromptSubmit"))
+        self.assertTrue(st.busy())
+        st.event(self.ev("Stop"))
+        self.assertFalse(st.busy())
+        st.pending["r"] = {"sid": "s1", "decision": None}
+        self.assertTrue(st.busy())            # a request waits for the watch
+
+    def test_forgotten_session_lets_it_sleep(self):
+        st = codenod.Store()
+        st.event(self.ev("UserPromptSubmit"))
+        st.sessions["s1"]["seen"] -= codenod.AWAKE_FOR + 1    # Claude Code quit without saying
+        self.assertFalse(st.busy())
+
+    def test_keep_awake_starts_and_stops(self):
+        awake = codenod.KeepAwake(["sh", "-c", "read _"])
+        awake.update(False)
+        self.assertIsNone(awake.proc)
+        awake.update(True)
+        proc = awake.proc
+        self.assertIsNone(proc.poll())        # running
+        awake.update(True)
+        self.assertIs(awake.proc, proc)       # not started twice
+        awake.update(False)
+        self.assertIsNone(awake.proc)
+        self.assertIsNotNone(proc.poll())     # stopped
+
+    def test_keep_awake_without_a_command(self):
+        awake = codenod.KeepAwake(None)
+        awake.update(True)
+        self.assertIsNone(awake.proc)
+        awake = codenod.KeepAwake([os.path.join(TMP, "no-such-program")])
+        awake.update(True)
+        self.assertIsNone(awake.command)
+        awake.update(True)                    # tries no more, and doesn't fail

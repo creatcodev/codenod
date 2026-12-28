@@ -83,6 +83,10 @@ waiting. It keeps reminding you while the request waits. Turn this off in the ap
 - The watch is asked only when Claude Code would ask you. In auto mode that is rare.
 - The computer must be awake, the bridge running, and the phone near the watch. Keep Tailscale
   connected on the phone: the watch reaches your computer through it.
+- While Claude works or waits for you, the bridge keeps the computer from going to sleep by
+  itself (macOS `caffeinate -i`, or `systemd-inhibit` on Linux). The screen can still turn off,
+  and closing a laptop's lid still puts it to sleep. To turn this off, set
+  `CODENOD_KEEP_AWAKE=0` for the bridge.
 - While CodeNod is open it checks every 3 seconds when Claude is busy and every 10 seconds
   when nothing is going on.
 - If the bridge is off or unreachable, Claude Code works as if CodeNod were not installed.
